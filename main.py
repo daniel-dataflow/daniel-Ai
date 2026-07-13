@@ -26,6 +26,15 @@ GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/"
     f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
 )
+
+# Google AI Studio 무료 티어 한도 (2026-07 기준, aistudio.google.com/usage 화면 참고)
+# Google이 API로 "잔여 할당량"을 제공하지 않기 때문에, 우리 DB에 쌓인 오늘자 요청 수를
+# 아래 RPD(일일 요청 한도)와 비교해서 "추정" 사용률을 보여주는 용도.
+# ※ 실제 한도는 Google 정책에 따라 언제든 바뀔 수 있으니 필요시 이 값만 갱신하면 됨.
+GEMINI_FREE_TIER_LIMITS = {
+    "gemini-3.1-flash-lite": {"rpm": 15, "tpm": 250_000, "rpd": 500},
+    "gemini-2.5-flash-lite": {"rpm": 10, "tpm": 250_000, "rpd": 20},
+}
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
 HISTORY_LIMIT = 10  # Gemini에 넘길 최근 대화 개수
@@ -217,6 +226,7 @@ app = FastAPI(lifespan=lifespan)
 
 
 @app.get("/healthz")
+@app.head("/healthz")
 async def healthz():
     return {"status": "ok"}
 
@@ -238,6 +248,42 @@ async def usage_dashboard(secret: str = ""):
         f"<td>{row['total_tokens']:,}</td></tr>"
         for row in daily
     )
+
+    # --- Gemini 무료 티어 사용률 (RPD 기준 추정치) ---
+    limits = GEMINI_FREE_TIER_LIMITS.get(GEMINI_MODEL)
+    if limits:
+        rpd_limit = limits["rpd"]
+        rpd_used = today["requests"]
+        rpd_pct = min(rpd_used / rpd_limit * 100, 100) if rpd_limit else 0
+        rpd_remaining = max(rpd_limit - rpd_used, 0)
+        bar_color = "#4a72d1" if rpd_pct < 70 else ("#e0a030" if rpd_pct < 90 else "#d14a4a")
+        quota_html = f"""
+      <h2 style="font-size:15px; margin-top:32px;">📊 Gemini 무료 티어 사용률 (모델: {GEMINI_MODEL})</h2>
+      <div style="border:1px solid #ddd; border-radius:8px; padding:16px;">
+        <div style="display:flex; justify-content:space-between; font-size:14px; margin-bottom:6px;">
+          <span>오늘 요청 {rpd_used} / {rpd_limit} (일일 한도)</span>
+          <span>{rpd_pct:.1f}% 사용 · {rpd_remaining}회 남음</span>
+        </div>
+        <div style="background:#eee; border-radius:6px; height:10px; overflow:hidden;">
+          <div style="width:{rpd_pct:.1f}%; background:{bar_color}; height:100%;"></div>
+        </div>
+        <p style="font-size:12px; color:#888; margin-top:10px; line-height:1.5;">
+          분당 한도(RPM {limits['rpm']}회, TPM {limits['tpm']:,}토큰)는 일 단위 집계로는
+          정확히 표시할 수 없어 제외했습니다. 위 %는 <b>우리 DB에 기록된 오늘자 요청 수</b>를
+          Google 공식 무료 티어 한도와 비교한 추정치이며, Google 서버가 집계하는 실제 값과
+          다를 수 있습니다 (예: 실패한 요청, 재시도 등은 저희 쪽에서 별도 처리).
+          정확한 실시간 수치는 아래 링크에서 확인하세요.
+        </p>
+      </div>
+        """
+    else:
+        quota_html = f"""
+      <h2 style="font-size:15px; margin-top:32px;">📊 Gemini 무료 티어 사용률</h2>
+      <p style="font-size:13px; color:#888;">
+        모델 "{GEMINI_MODEL}"에 대한 한도 정보가 등록되어 있지 않습니다.
+        GEMINI_FREE_TIER_LIMITS 딕셔너리에 값을 추가해주세요.
+      </p>
+        """
 
     html = f"""
     <html>
@@ -279,6 +325,8 @@ async def usage_dashboard(secret: str = ""):
         <tr><th>날짜</th><th>요청 수</th><th>토큰</th></tr>
         {rows_html or '<tr><td colspan="3">아직 기록 없음</td></tr>'}
       </table>
+
+      {quota_html}
 
       <p class="note">
         위 수치는 <b>이 봇이 실제로 사용한 토큰</b>을 우리 DB에서 직접 집계한 값입니다.<br>
