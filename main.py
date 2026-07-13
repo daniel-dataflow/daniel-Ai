@@ -47,13 +47,22 @@ async def init_db():
                 telegram_user_id BIGINT NOT NULL,
                 role TEXT NOT NULL,          -- 'user' | 'assistant'
                 message TEXT NOT NULL,
-                prompt_tokens INT NOT NULL DEFAULT 0,
-                completion_tokens INT NOT NULL DEFAULT 0,
-                total_tokens INT NOT NULL DEFAULT 0,
-                model TEXT,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
             """
+        )
+        # 기존 테이블에 컬럼이 없는 경우를 대비한 자동 마이그레이션
+        await conn.execute(
+            "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS prompt_tokens INT NOT NULL DEFAULT 0;"
+        )
+        await conn.execute(
+            "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS completion_tokens INT NOT NULL DEFAULT 0;"
+        )
+        await conn.execute(
+            "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS total_tokens INT NOT NULL DEFAULT 0;"
+        )
+        await conn.execute(
+            "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS model TEXT;"
         )
 
 
@@ -217,7 +226,11 @@ async def usage_dashboard(secret: str = ""):
     if secret != USAGE_SECRET:
         return HTMLResponse("<p>Forbidden. Add ?secret=... to the URL.</p>", status_code=403)
 
-    today, all_time, daily = await get_usage_stats()
+    try:
+        today, all_time, daily = await get_usage_stats()
+    except Exception as e:
+        log.exception("usage_dashboard query failed")
+        return HTMLResponse(f"<p>DB 조회 중 오류: {e}</p>", status_code=500)
 
     rows_html = "".join(
         f"<tr><td>{row['day'].strftime('%Y-%m-%d')}</td>"
