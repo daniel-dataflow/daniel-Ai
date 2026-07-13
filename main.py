@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import asyncpg
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("lite-bot")
@@ -18,8 +19,9 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 ALLOWED_USER_ID = int(os.environ["TELEGRAM_ALLOWED_USER_ID"])
 PUBLIC_URL = os.environ["PUBLIC_URL"]  # 예: https://daniel-lite-bot.onrender.com
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "hook")
+USAGE_SECRET = os.environ.get("USAGE_SECRET", WEBHOOK_SECRET)
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/"
     f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
@@ -45,19 +47,39 @@ async def init_db():
                 telegram_user_id BIGINT NOT NULL,
                 role TEXT NOT NULL,          -- 'user' | 'assistant'
                 message TEXT NOT NULL,
+                prompt_tokens INT NOT NULL DEFAULT 0,
+                completion_tokens INT NOT NULL DEFAULT 0,
+                total_tokens INT NOT NULL DEFAULT 0,
+                model TEXT,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
             """
         )
 
 
-async def save_message(user_id: int, role: str, message: str):
+async def save_message(
+    user_id: int,
+    role: str,
+    message: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    model: str | None = None,
+):
     async with db_pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO conversations (telegram_user_id, role, message) VALUES ($1, $2, $3)",
+            """
+            INSERT INTO conversations
+                (telegram_user_id, role, message, prompt_tokens, completion_tokens, total_tokens, model)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            """,
             user_id,
             role,
             message,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            model,
         )
 
 
@@ -76,10 +98,49 @@ async def get_recent_history(user_id: int, limit: int = HISTORY_LIMIT):
     return list(reversed(rows))  # 오래된 순으로 정렬
 
 
+async def get_usage_stats():
+    async with db_pool.acquire() as conn:
+        today = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE role = 'assistant') AS requests,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens
+            FROM conversations
+            WHERE role = 'assistant' AND created_at >= date_trunc('day', now())
+            """
+        )
+        all_time = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE role = 'assistant') AS requests,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens
+            FROM conversations
+            WHERE role = 'assistant'
+            """
+        )
+        daily_breakdown = await conn.fetch(
+            """
+            SELECT
+                date_trunc('day', created_at) AS day,
+                COUNT(*) AS requests,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens
+            FROM conversations
+            WHERE role = 'assistant' AND created_at >= now() - interval '7 days'
+            GROUP BY day
+            ORDER BY day DESC
+            """
+        )
+    return today, all_time, daily_breakdown
+
+
 # ---------------------------------------------------------------------------
 # Gemini 호출
 # ---------------------------------------------------------------------------
-async def call_gemini(user_id: int, user_text: str) -> str:
+async def call_gemini(user_id: int, user_text: str):
     history = await get_recent_history(user_id)
 
     contents = []
@@ -93,16 +154,25 @@ async def call_gemini(user_id: int, user_text: str) -> str:
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(GEMINI_URL, json=payload)
 
+    empty_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
     if resp.status_code != 200:
         log.error("Gemini error %s: %s", resp.status_code, resp.text[:500])
-        return "죄송해요, 지금 응답을 만드는 데 문제가 생겼어요. 잠시 후 다시 시도해주세요."
+        return "죄송해요, 지금 응답을 만드는 데 문제가 생겼어요. 잠시 후 다시 시도해주세요.", empty_usage
 
     data = resp.json()
+    usage_meta = data.get("usageMetadata", {})
+    usage = {
+        "prompt_tokens": usage_meta.get("promptTokenCount", 0),
+        "completion_tokens": usage_meta.get("candidatesTokenCount", 0),
+        "total_tokens": usage_meta.get("totalTokenCount", 0),
+    }
+
     try:
-        return data["candidates"][0]["content"]["parts"][0]["text"]
+        return data["candidates"][0]["content"]["parts"][0]["text"], usage
     except (KeyError, IndexError):
         log.error("Unexpected Gemini response shape: %s", data)
-        return "죄송해요, 응답을 해석하지 못했어요."
+        return "죄송해요, 응답을 해석하지 못했어요.", usage
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +212,73 @@ async def healthz():
     return {"status": "ok"}
 
 
+@app.get("/usage", response_class=HTMLResponse)
+async def usage_dashboard(secret: str = ""):
+    if secret != USAGE_SECRET:
+        return HTMLResponse("<p>Forbidden. Add ?secret=... to the URL.</p>", status_code=403)
+
+    today, all_time, daily = await get_usage_stats()
+
+    rows_html = "".join(
+        f"<tr><td>{row['day'].strftime('%Y-%m-%d')}</td>"
+        f"<td>{row['requests']}</td>"
+        f"<td>{row['total_tokens']:,}</td></tr>"
+        for row in daily
+    )
+
+    html = f"""
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <title>토큰 사용량</title>
+      <style>
+        body {{ font-family: -apple-system, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #222; }}
+        h1 {{ font-size: 20px; }}
+        .cards {{ display: flex; gap: 16px; margin: 24px 0; }}
+        .card {{ flex: 1; border: 1px solid #ddd; border-radius: 8px; padding: 16px; }}
+        .card .label {{ font-size: 12px; color: #888; }}
+        .card .value {{ font-size: 22px; font-weight: 600; margin-top: 4px; }}
+        table {{ width: 100%; border-collapse: collapse; margin-top: 16px; }}
+        th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid #eee; font-size: 14px; }}
+        .note {{ font-size: 13px; color: #888; margin-top: 24px; line-height: 1.6; }}
+        a {{ color: #4a72d1; }}
+      </style>
+    </head>
+    <body>
+      <h1>🤖 AI 토큰 사용량</h1>
+      <div class="cards">
+        <div class="card">
+          <div class="label">오늘 요청 수</div>
+          <div class="value">{today['requests']}</div>
+        </div>
+        <div class="card">
+          <div class="label">오늘 사용 토큰</div>
+          <div class="value">{today['total_tokens']:,}</div>
+        </div>
+        <div class="card">
+          <div class="label">누적 사용 토큰</div>
+          <div class="value">{all_time['total_tokens']:,}</div>
+        </div>
+      </div>
+
+      <h2 style="font-size:15px;">최근 7일 추이</h2>
+      <table>
+        <tr><th>날짜</th><th>요청 수</th><th>토큰</th></tr>
+        {rows_html or '<tr><td colspan="3">아직 기록 없음</td></tr>'}
+      </table>
+
+      <p class="note">
+        위 수치는 <b>이 봇이 실제로 사용한 토큰</b>을 우리 DB에서 직접 집계한 값입니다.<br>
+        Google 계정에 <b>남은 무료 할당량</b>은 API로 조회가 안 되며, 아래 Google 공식 페이지에서
+        실시간으로 확인해야 합니다:<br>
+        <a href="https://aistudio.google.com/usage" target="_blank">aistudio.google.com/usage</a>
+      </p>
+    </body>
+    </html>
+    """
+    return HTMLResponse(html)
+
+
 @app.post("/webhook/{secret}")
 async def telegram_webhook(secret: str, request: Request):
     if secret != WEBHOOK_SECRET:
@@ -164,8 +301,16 @@ async def telegram_webhook(secret: str, request: Request):
         return {"ok": True}
 
     await save_message(user_id, "user", text)
-    reply = await call_gemini(user_id, text)
-    await save_message(user_id, "assistant", reply)
+    reply, usage = await call_gemini(user_id, text)
+    await save_message(
+        user_id,
+        "assistant",
+        reply,
+        prompt_tokens=usage["prompt_tokens"],
+        completion_tokens=usage["completion_tokens"],
+        total_tokens=usage["total_tokens"],
+        model=GEMINI_MODEL,
+    )
     await send_telegram_message(chat_id, reply)
 
     return {"ok": True}
