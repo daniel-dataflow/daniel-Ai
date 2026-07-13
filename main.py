@@ -130,17 +130,20 @@ async def get_usage_stats():
             """
         )
         # Google의 RPD(일일 요청 한도)는 한국시간이 아니라 태평양시간(PT) 자정에 리셋됨.
-        # 위 today 값은 화면용(한국시간 기준 '오늘'), 아래 값은 실제 한도 비교용(PT 기준 '오늘').
+        # 위 today 값은 화면용(한국시간 기준 '오늘', 모델 무관 전체 합계),
+        # 아래 값은 실제 한도 비교용(PT 기준 '오늘' + 현재 모델(GEMINI_MODEL)만) - Google도 모델별로 RPD를 따로 관리함.
         today_pt = await conn.fetchrow(
             """
             SELECT COUNT(*) FILTER (WHERE role = 'assistant') AS requests
             FROM conversations
             WHERE role = 'assistant'
+              AND model = $1
               AND created_at >= (
                   date_trunc('day', now() AT TIME ZONE 'America/Los_Angeles')
                   AT TIME ZONE 'America/Los_Angeles'
               )
-            """
+            """,
+            GEMINI_MODEL,
         )
         all_time = await conn.fetchrow(
             """
@@ -167,14 +170,16 @@ async def get_usage_stats():
         )
         # 방금 지난 60초 동안의 요청/토큰 (Google의 RPM·TPM 롤링 윈도우와 동일한 방식).
         # 순간치라서 시간이 지나면 자동으로 내려감 - "지금 당장 너무 몰아쳤나"를 보는 용도.
+        # 이것도 RPM/TPM이 모델별로 따로 관리되므로 현재 모델(GEMINI_MODEL)만 집계.
         last_minute = await conn.fetchrow(
             """
             SELECT
                 COUNT(*) FILTER (WHERE role = 'assistant') AS requests,
                 COALESCE(SUM(total_tokens), 0) AS total_tokens
             FROM conversations
-            WHERE role = 'assistant' AND created_at >= now() - interval '60 seconds'
-            """
+            WHERE role = 'assistant' AND model = $1 AND created_at >= now() - interval '60 seconds'
+            """,
+            GEMINI_MODEL,
         )
     return today, all_time, daily_breakdown, today_pt, last_minute
 
@@ -348,6 +353,11 @@ async def usage_dashboard(secret: str = ""):
     </head>
     <body>
       <h1>🤖 AI 토큰 사용량</h1>
+      <p style="font-size:12px; color:#888; margin-top:-8px;">
+        아래 카드/표는 <b>모델 구분 없이 전체 합계</b>, 그 아래 게이지는
+        <b>현재 모델({GEMINI_MODEL})만</b> 따로 집계한 값입니다. Google도 모델별로 한도를
+        따로 관리하기 때문에 숫자가 서로 다를 수 있어요.
+      </p>
       <div class="cards">
         <div class="card">
           <div class="label">오늘 요청 수</div>
