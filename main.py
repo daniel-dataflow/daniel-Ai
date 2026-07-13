@@ -337,23 +337,40 @@ async def usage_dashboard(secret: str = ""):
         last_msg_note = f"'{GEMINI_MODEL}' 모델로 기록된 응답이 아직 없습니다"
 
     # 진단용: PT 기준 '오늘' 구간에 실제 DB에 어떤 model 값들이 몇 건씩 있는지
+    total_today_all_models = sum(row["requests"] for row in model_breakdown_today)
+    matched_today = next(
+        (
+            row["requests"]
+            for row in model_breakdown_today
+            if row["model"].strip().lower() == GEMINI_MODEL.strip().lower()
+        ),
+        0,
+    )
+    mismatched_today = total_today_all_models - matched_today
+
     model_debug_rows = "".join(
-        f"<tr><td>{row['model']}</td><td>{row['requests']}</td></tr>"
+        (
+            f"<tr style='color:#d14a4a; font-weight:600;'><td>{row['model']} ⚠️ 불일치</td><td>{row['requests']}</td></tr>"
+            if row["model"].strip().lower() != GEMINI_MODEL.strip().lower()
+            else f"<tr><td>{row['model']} ✅</td><td>{row['requests']}</td></tr>"
+        )
         for row in model_breakdown_today
     )
     model_debug_html = f"""
-      <details style="margin-top:14px; font-size:12px; color:#888;">
-        <summary style="cursor:pointer;">🔍 RPD 숫자가 안 맞을 때 - 오늘(PT) 구간 model 값 분포 보기</summary>
-        <table style="margin-top:8px;">
+      <div style="margin-top:14px; border:1px dashed #ccc; border-radius:8px; padding:12px; font-size:12px; color:#555;">
+        <div style="font-weight:700; color:#333; margin-bottom:6px;">
+          🔍 오늘(PT) 구간 model 값 분포 &mdash; 총 {total_today_all_models}건 중
+          현재 모델과 일치 {matched_today}건 / 불일치(또는 NULL) {mismatched_today}건
+        </div>
+        <table style="margin-top:4px;">
           <tr><th>DB에 저장된 model 값</th><th>건수</th></tr>
           {model_debug_rows or '<tr><td colspan="2">기록 없음</td></tr>'}
         </table>
         <p style="margin-top:6px;">
-          현재 코드가 보고 있는 모델명은 <code>{GEMINI_MODEL}</code> 입니다.
-          위 표에서 이 값과 철자가 다르거나 "(model 값 없음/NULL)"로 찍히는 행이 있다면
-          그 건들이 RPD 집계에서 빠지고 있는 겁니다.
+          현재 코드가 보고 있는 모델명: <code>{GEMINI_MODEL}</code>.
+          빨간 ⚠️ 행이 바로 RPD 집계에서 빠지고 있는 건들입니다.
         </p>
-      </details>
+      </div>
     """
 
     # --- Gemini 무료 티어 사용률: RPM / TPM / RPD 3종 ---
@@ -384,6 +401,7 @@ async def usage_dashboard(secret: str = ""):
         <p style="font-size:12px; color:#888; margin:-8px 0 14px;">{last_msg_note}</p>
         {tpm_bar}
         {rpd_bar}
+        {model_debug_html}
         <p style="font-size:13px; margin:10px 0 0; padding:10px; background:#f5f5f5; border-radius:6px;">
           <b>오늘 진짜로 채팅이 막히는 건 RPD뿐입니다.</b>
           RPM/TPM은 순간(60초 롤링) 지표라 잠깐 초과해도 429 에러 한 번 나고
@@ -397,7 +415,6 @@ async def usage_dashboard(secret: str = ""):
           <b>우리 DB에 기록된 값</b> 기준 추정치이며, Google이 실시간으로 집계하는 값과
           약간의 지연·오차가 있을 수 있습니다. 정확한 실시간 수치는 아래 링크에서 확인하세요.
         </p>
-        {model_debug_html}
       </div>
         """
     else:
