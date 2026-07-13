@@ -1,6 +1,7 @@
 import os
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 import asyncpg
 import httpx
@@ -132,18 +133,34 @@ async def get_usage_stats():
         # Google의 RPD(일일 요청 한도)는 한국시간이 아니라 태평양시간(PT) 자정에 리셋됨.
         # 위 today 값은 화면용(한국시간 기준 '오늘', 모델 무관 전체 합계),
         # 아래 값은 실제 한도 비교용(PT 기준 '오늘' + 현재 모델(GEMINI_MODEL)만) - Google도 모델별로 RPD를 따로 관리함.
+        # model 비교는 공백/대소문자 차이로 조용히 빠지는 걸 막기 위해 lower(trim(...))으로 완화.
         today_pt = await conn.fetchrow(
             """
             SELECT COUNT(*) FILTER (WHERE role = 'assistant') AS requests
             FROM conversations
             WHERE role = 'assistant'
-              AND model = $1
+              AND lower(trim(model)) = lower(trim($1))
               AND created_at >= (
                   date_trunc('day', now() AT TIME ZONE 'America/Los_Angeles')
                   AT TIME ZONE 'America/Los_Angeles'
               )
             """,
             GEMINI_MODEL,
+        )
+        # 진단용: 위 PT 기준 '오늘' 구간에 실제로 어떤 model 값들이 몇 건씩 저장돼 있는지.
+        # RPD 숫자가 Google 화면과 안 맞을 때 원인 파악용 (예: NULL, 오타, 예전 모델명 등).
+        model_breakdown_today = await conn.fetch(
+            """
+            SELECT COALESCE(model, '(model 값 없음/NULL)') AS model, COUNT(*) AS requests
+            FROM conversations
+            WHERE role = 'assistant'
+              AND created_at >= (
+                  date_trunc('day', now() AT TIME ZONE 'America/Los_Angeles')
+                  AT TIME ZONE 'America/Los_Angeles'
+              )
+            GROUP BY model
+            ORDER BY requests DESC
+            """
         )
         all_time = await conn.fetchrow(
             """
@@ -156,6 +173,7 @@ async def get_usage_stats():
             WHERE role = 'assistant'
             """
         )
+        # 7일 추이도 현재 모델(GEMINI_MODEL)만 집계 - 예전에 다른 모델 쓰던 기록이 섞이지 않게.
         daily_breakdown = await conn.fetch(
             """
             SELECT
@@ -163,10 +181,13 @@ async def get_usage_stats():
                 COUNT(*) AS requests,
                 COALESCE(SUM(total_tokens), 0) AS total_tokens
             FROM conversations
-            WHERE role = 'assistant' AND created_at >= now() - interval '7 days'
+            WHERE role = 'assistant'
+              AND lower(trim(model)) = lower(trim($1))
+              AND created_at >= now() - interval '7 days'
             GROUP BY day
             ORDER BY day DESC
-            """
+            """,
+            GEMINI_MODEL,
         )
         # 방금 지난 60초 동안의 요청/토큰 (Google의 RPM·TPM 롤링 윈도우와 동일한 방식).
         # 순간치라서 시간이 지나면 자동으로 내려감 - "지금 당장 너무 몰아쳤나"를 보는 용도.
@@ -177,11 +198,22 @@ async def get_usage_stats():
                 COUNT(*) FILTER (WHERE role = 'assistant') AS requests,
                 COALESCE(SUM(total_tokens), 0) AS total_tokens
             FROM conversations
-            WHERE role = 'assistant' AND model = $1 AND created_at >= now() - interval '60 seconds'
+            WHERE role = 'assistant'
+              AND lower(trim(model)) = lower(trim($1))
+              AND created_at >= now() - interval '60 seconds'
             """,
             GEMINI_MODEL,
         )
-    return today, all_time, daily_breakdown, today_pt, last_minute
+        # 방금 있었던 가장 최근 assistant 메시지 시각 (RPM/TPM이 0으로 보일 때
+        # "60초가 지나서 0인 것"과 "집계가 안 되는 버그"를 구분하기 위한 참고용).
+        last_message_at = await conn.fetchval(
+            """
+            SELECT MAX(created_at) FROM conversations
+            WHERE role = 'assistant' AND lower(trim(model)) = lower(trim($1))
+            """,
+            GEMINI_MODEL,
+        )
+    return today, all_time, daily_breakdown, today_pt, last_minute, model_breakdown_today, last_message_at
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +298,15 @@ async def usage_dashboard(secret: str = ""):
         return HTMLResponse("<p>Forbidden. Add ?secret=... to the URL.</p>", status_code=403)
 
     try:
-        today, all_time, daily, today_pt, last_minute = await get_usage_stats()
+        (
+            today,
+            all_time,
+            daily,
+            today_pt,
+            last_minute,
+            model_breakdown_today,
+            last_message_at,
+        ) = await get_usage_stats()
     except Exception as e:
         log.exception("usage_dashboard query failed")
         return HTMLResponse(f"<p>DB 조회 중 오류: {e}</p>", status_code=500)
@@ -278,8 +318,45 @@ async def usage_dashboard(secret: str = ""):
         for row in daily
     )
 
-    # --- Gemini 무료 티어 사용률: RPM / TPM / RPD 3종 ---
     limits = GEMINI_FREE_TIER_LIMITS.get(GEMINI_MODEL)
+    rpd_used = today_pt["requests"]
+    rpd_limit = limits["rpd"] if limits else None
+    rpd_remaining = max(rpd_limit - rpd_used, 0) if rpd_limit else None
+    rpd_pct = min(rpd_used / rpd_limit * 100, 100) if rpd_limit else 0
+    rpd_color = "#4a72d1" if rpd_pct < 70 else ("#e0a030" if rpd_pct < 90 else "#d14a4a")
+
+    # 최근 대화가 언제였는지 (RPM/TPM이 0으로 보일 때 "60초 지나서 0"인지 "집계 안 되는 버그"인지 구분용)
+    if last_message_at:
+        secs_ago = (datetime.now(timezone.utc) - last_message_at).total_seconds()
+        if secs_ago < 60:
+            last_msg_note = f"마지막 응답 {int(secs_ago)}초 전 (RPM/TPM 창 안에 있음)"
+        else:
+            mins_ago = int(secs_ago // 60)
+            last_msg_note = f"마지막 응답 {mins_ago}분 전 (60초가 지나서 RPM/TPM이 0으로 보이는 게 정상)"
+    else:
+        last_msg_note = f"'{GEMINI_MODEL}' 모델로 기록된 응답이 아직 없습니다"
+
+    # 진단용: PT 기준 '오늘' 구간에 실제 DB에 어떤 model 값들이 몇 건씩 있는지
+    model_debug_rows = "".join(
+        f"<tr><td>{row['model']}</td><td>{row['requests']}</td></tr>"
+        for row in model_breakdown_today
+    )
+    model_debug_html = f"""
+      <details style="margin-top:14px; font-size:12px; color:#888;">
+        <summary style="cursor:pointer;">🔍 RPD 숫자가 안 맞을 때 - 오늘(PT) 구간 model 값 분포 보기</summary>
+        <table style="margin-top:8px;">
+          <tr><th>DB에 저장된 model 값</th><th>건수</th></tr>
+          {model_debug_rows or '<tr><td colspan="2">기록 없음</td></tr>'}
+        </table>
+        <p style="margin-top:6px;">
+          현재 코드가 보고 있는 모델명은 <code>{GEMINI_MODEL}</code> 입니다.
+          위 표에서 이 값과 철자가 다르거나 "(model 값 없음/NULL)"로 찍히는 행이 있다면
+          그 건들이 RPD 집계에서 빠지고 있는 겁니다.
+        </p>
+      </details>
+    """
+
+    # --- Gemini 무료 티어 사용률: RPM / TPM / RPD 3종 ---
     if limits:
         def bar(label, used, limit, unit=""):
             pct = min(used / limit * 100, 100) if limit else 0
@@ -298,15 +375,13 @@ async def usage_dashboard(secret: str = ""):
 
         rpm_bar = bar("RPM (방금 60초간 요청)", last_minute["requests"], limits["rpm"], "회")
         tpm_bar = bar("TPM (방금 60초간 토큰)", last_minute["total_tokens"], limits["tpm"], "토큰")
-        rpd_used = today_pt["requests"]
-        rpd_limit = limits["rpd"]
-        rpd_remaining = max(rpd_limit - rpd_used, 0)
         rpd_bar = bar("RPD (오늘 누적 요청, PT 기준)", rpd_used, rpd_limit, "회")
 
         quota_html = f"""
       <h2 style="font-size:15px; margin-top:32px;">📊 Gemini 무료 티어 사용률 (모델: {GEMINI_MODEL})</h2>
       <div style="border:1px solid #ddd; border-radius:8px; padding:16px;">
         {rpm_bar}
+        <p style="font-size:12px; color:#888; margin:-8px 0 14px;">{last_msg_note}</p>
         {tpm_bar}
         {rpd_bar}
         <p style="font-size:13px; margin:10px 0 0; padding:10px; background:#f5f5f5; border-radius:6px;">
@@ -322,6 +397,7 @@ async def usage_dashboard(secret: str = ""):
           <b>우리 DB에 기록된 값</b> 기준 추정치이며, Google이 실시간으로 집계하는 값과
           약간의 지연·오차가 있을 수 있습니다. 정확한 실시간 수치는 아래 링크에서 확인하세요.
         </p>
+        {model_debug_html}
       </div>
         """
     else:
@@ -332,6 +408,13 @@ async def usage_dashboard(secret: str = ""):
         GEMINI_FREE_TIER_LIMITS 딕셔너리에 값을 추가해주세요.
       </p>
         """
+
+    rpd_card_value = (
+        f"{rpd_used} / {rpd_limit}" if rpd_limit else f"{rpd_used}"
+    )
+    rpd_card_sub = (
+        f"{rpd_remaining:,}회 남음" if rpd_remaining is not None else ""
+    )
 
     html = f"""
     <html>
@@ -345,6 +428,9 @@ async def usage_dashboard(secret: str = ""):
         .card {{ flex: 1; border: 1px solid #ddd; border-radius: 8px; padding: 16px; }}
         .card .label {{ font-size: 12px; color: #888; }}
         .card .value {{ font-size: 22px; font-weight: 600; margin-top: 4px; }}
+        .card.highlight {{ border: 2px solid {rpd_color}; background: #fafcff; }}
+        .card.highlight .value {{ font-size: 28px; color: {rpd_color}; }}
+        .card.highlight .sub {{ font-size: 14px; font-weight: 700; color: {rpd_color}; margin-top: 2px; }}
         table {{ width: 100%; border-collapse: collapse; margin-top: 16px; }}
         th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid #eee; font-size: 14px; }}
         .note {{ font-size: 13px; color: #888; margin-top: 24px; line-height: 1.6; }}
@@ -354,17 +440,17 @@ async def usage_dashboard(secret: str = ""):
     <body>
       <h1>🤖 AI 토큰 사용량</h1>
       <p style="font-size:12px; color:#888; margin-top:-8px;">
-        아래 카드/표는 <b>모델 구분 없이 전체 합계</b>, 그 아래 게이지는
-        <b>현재 모델({GEMINI_MODEL})만</b> 따로 집계한 값입니다. Google도 모델별로 한도를
-        따로 관리하기 때문에 숫자가 서로 다를 수 있어요.
+        첫 카드와 아래 게이지는 <b>현재 모델({GEMINI_MODEL})만</b> 집계한 값,
+        나머지 카드/7일 표는 <b>모델 구분 없이 전체 합계</b>입니다.
       </p>
       <div class="cards">
-        <div class="card">
-          <div class="label">오늘 요청 수</div>
-          <div class="value">{today['requests']}</div>
+        <div class="card highlight">
+          <div class="label">오늘 요청 (RPD, {GEMINI_MODEL})</div>
+          <div class="value">{rpd_card_value}</div>
+          <div class="sub">{rpd_card_sub}</div>
         </div>
         <div class="card">
-          <div class="label">오늘 사용 토큰</div>
+          <div class="label">오늘 사용 토큰 (전체 모델 합계)</div>
           <div class="value">{today['total_tokens']:,}</div>
         </div>
         <div class="card">
@@ -373,7 +459,7 @@ async def usage_dashboard(secret: str = ""):
         </div>
       </div>
 
-      <h2 style="font-size:15px;">최근 7일 추이</h2>
+      <h2 style="font-size:15px;">최근 7일 추이 (모델: {GEMINI_MODEL} 기준)</h2>
       <table>
         <tr><th>날짜</th><th>요청 수</th><th>토큰</th></tr>
         {rows_html or '<tr><td colspan="3">아직 기록 없음</td></tr>'}
