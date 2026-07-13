@@ -129,6 +129,19 @@ async def get_usage_stats():
             WHERE role = 'assistant' AND created_at >= date_trunc('day', now())
             """
         )
+        # Google의 RPD(일일 요청 한도)는 한국시간이 아니라 태평양시간(PT) 자정에 리셋됨.
+        # 위 today 값은 화면용(한국시간 기준 '오늘'), 아래 값은 실제 한도 비교용(PT 기준 '오늘').
+        today_pt = await conn.fetchrow(
+            """
+            SELECT COUNT(*) FILTER (WHERE role = 'assistant') AS requests
+            FROM conversations
+            WHERE role = 'assistant'
+              AND created_at >= (
+                  date_trunc('day', now() AT TIME ZONE 'America/Los_Angeles')
+                  AT TIME ZONE 'America/Los_Angeles'
+              )
+            """
+        )
         all_time = await conn.fetchrow(
             """
             SELECT
@@ -152,7 +165,18 @@ async def get_usage_stats():
             ORDER BY day DESC
             """
         )
-    return today, all_time, daily_breakdown
+        # 방금 지난 60초 동안의 요청/토큰 (Google의 RPM·TPM 롤링 윈도우와 동일한 방식).
+        # 순간치라서 시간이 지나면 자동으로 내려감 - "지금 당장 너무 몰아쳤나"를 보는 용도.
+        last_minute = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE role = 'assistant') AS requests,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens
+            FROM conversations
+            WHERE role = 'assistant' AND created_at >= now() - interval '60 seconds'
+            """
+        )
+    return today, all_time, daily_breakdown, today_pt, last_minute
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +261,7 @@ async def usage_dashboard(secret: str = ""):
         return HTMLResponse("<p>Forbidden. Add ?secret=... to the URL.</p>", status_code=403)
 
     try:
-        today, all_time, daily = await get_usage_stats()
+        today, all_time, daily, today_pt, last_minute = await get_usage_stats()
     except Exception as e:
         log.exception("usage_dashboard query failed")
         return HTMLResponse(f"<p>DB 조회 중 오류: {e}</p>", status_code=500)
@@ -249,30 +273,49 @@ async def usage_dashboard(secret: str = ""):
         for row in daily
     )
 
-    # --- Gemini 무료 티어 사용률 (RPD 기준 추정치) ---
+    # --- Gemini 무료 티어 사용률: RPM / TPM / RPD 3종 ---
     limits = GEMINI_FREE_TIER_LIMITS.get(GEMINI_MODEL)
     if limits:
+        def bar(label, used, limit, unit=""):
+            pct = min(used / limit * 100, 100) if limit else 0
+            color = "#4a72d1" if pct < 70 else ("#e0a030" if pct < 90 else "#d14a4a")
+            return f"""
+        <div style="margin-bottom:14px;">
+          <div style="display:flex; justify-content:space-between; font-size:14px; margin-bottom:4px;">
+            <span>{label}: {used:,}{unit} / {limit:,}{unit}</span>
+            <span>{pct:.1f}%</span>
+          </div>
+          <div style="background:#eee; border-radius:6px; height:10px; overflow:hidden;">
+            <div style="width:{pct:.1f}%; background:{color}; height:100%;"></div>
+          </div>
+        </div>
+            """
+
+        rpm_bar = bar("RPM (방금 60초간 요청)", last_minute["requests"], limits["rpm"], "회")
+        tpm_bar = bar("TPM (방금 60초간 토큰)", last_minute["total_tokens"], limits["tpm"], "토큰")
+        rpd_used = today_pt["requests"]
         rpd_limit = limits["rpd"]
-        rpd_used = today["requests"]
-        rpd_pct = min(rpd_used / rpd_limit * 100, 100) if rpd_limit else 0
         rpd_remaining = max(rpd_limit - rpd_used, 0)
-        bar_color = "#4a72d1" if rpd_pct < 70 else ("#e0a030" if rpd_pct < 90 else "#d14a4a")
+        rpd_bar = bar("RPD (오늘 누적 요청, PT 기준)", rpd_used, rpd_limit, "회")
+
         quota_html = f"""
       <h2 style="font-size:15px; margin-top:32px;">📊 Gemini 무료 티어 사용률 (모델: {GEMINI_MODEL})</h2>
       <div style="border:1px solid #ddd; border-radius:8px; padding:16px;">
-        <div style="display:flex; justify-content:space-between; font-size:14px; margin-bottom:6px;">
-          <span>오늘 요청 {rpd_used} / {rpd_limit} (일일 한도)</span>
-          <span>{rpd_pct:.1f}% 사용 · {rpd_remaining}회 남음</span>
-        </div>
-        <div style="background:#eee; border-radius:6px; height:10px; overflow:hidden;">
-          <div style="width:{rpd_pct:.1f}%; background:{bar_color}; height:100%;"></div>
-        </div>
+        {rpm_bar}
+        {tpm_bar}
+        {rpd_bar}
+        <p style="font-size:13px; margin:10px 0 0; padding:10px; background:#f5f5f5; border-radius:6px;">
+          <b>오늘 진짜로 채팅이 막히는 건 RPD뿐입니다.</b>
+          RPM/TPM은 순간(60초 롤링) 지표라 잠깐 초과해도 429 에러 한 번 나고
+          다음 순간 바로 자동 회복됩니다 &mdash; 하루 전체가 막히는 게 아니에요.
+          반면 RPD(일일 요청 한도, {rpd_limit:,}회)를 다 쓰면 그날은 태평양시간(PT) 자정까지 복구 안 됩니다.
+          지금 RPD 남은 횟수: <b>{rpd_remaining:,}회</b>.
+        </p>
         <p style="font-size:12px; color:#888; margin-top:10px; line-height:1.5;">
-          분당 한도(RPM {limits['rpm']}회, TPM {limits['tpm']:,}토큰)는 일 단위 집계로는
-          정확히 표시할 수 없어 제외했습니다. 위 %는 <b>우리 DB에 기록된 오늘자 요청 수</b>를
-          Google 공식 무료 티어 한도와 비교한 추정치이며, Google 서버가 집계하는 실제 값과
-          다를 수 있습니다 (예: 실패한 요청, 재시도 등은 저희 쪽에서 별도 처리).
-          정확한 실시간 수치는 아래 링크에서 확인하세요.
+          ※ Google 무료 티어에는 "하루 토큰 총량 한도"라는 항목 자체가 없습니다
+          (일부 모델에 한해 TPD가 있지만 현재 모델은 해당 없음). 위 수치는
+          <b>우리 DB에 기록된 값</b> 기준 추정치이며, Google이 실시간으로 집계하는 값과
+          약간의 지연·오차가 있을 수 있습니다. 정확한 실시간 수치는 아래 링크에서 확인하세요.
         </p>
       </div>
         """
